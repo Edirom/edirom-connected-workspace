@@ -95,6 +95,20 @@ const TRANSLATIONS = {
         'notify.sessionFull': 'This session is full.',
         'notify.serverFull': 'The server is currently busy. Please try again later.',
         'notify.incompatible': 'Client and server are not compatible. Please reload the page.',
+
+        // Sending a document to another device
+        'share.title': 'Send to device',
+        'share.noTargets': 'There is no other device in this session.',
+        'share.notInSession': 'Join a session first to send documents to other devices.',
+        'share.noOtherDevices': 'There is no other device in this session yet.',
+        'share.sent': 'Sent to "{name}".',
+        'share.swapped': 'Swapped documents with "{name}".',
+        'share.received': 'Document received from "{name}".',
+        'share.failed.unavailable': '"{name}" cannot be reached right now.',
+        'share.failed.timeout': '"{name}" did not respond. The document stays open here.',
+        'share.failed.left': '"{name}" is no longer in the session.',
+        'share.failed.rejected': '"{name}" could not open the document.',
+        'share.failed.generic': 'The document could not be sent.',
     },
 
     de: {
@@ -164,6 +178,20 @@ const TRANSLATIONS = {
         'notify.sessionFull': 'Diese Sitzung ist voll.',
         'notify.serverFull': 'Der Server ist derzeit ausgelastet. Bitte versuchen Sie es später erneut.',
         'notify.incompatible': 'Client und Server sind nicht kompatibel. Bitte laden Sie die Seite neu.',
+
+        // Dokument an ein anderes Gerät senden
+        'share.title': 'An Gerät senden',
+        'share.noTargets': 'In dieser Sitzung befindet sich kein anderes Gerät.',
+        'share.notInSession': 'Treten Sie zuerst einer Sitzung bei, um Dokumente an andere Geräte zu senden.',
+        'share.noOtherDevices': 'In dieser Sitzung befindet sich noch kein anderes Gerät.',
+        'share.sent': 'An "{name}" gesendet.',
+        'share.swapped': 'Dokumente mit "{name}" getauscht.',
+        'share.received': 'Dokument von "{name}" empfangen.',
+        'share.failed.unavailable': '"{name}" ist gerade nicht erreichbar.',
+        'share.failed.timeout': '"{name}" hat nicht geantwortet. Das Dokument bleibt hier geöffnet.',
+        'share.failed.left': '"{name}" ist nicht mehr in der Sitzung.',
+        'share.failed.rejected': '"{name}" konnte das Dokument nicht öffnen.',
+        'share.failed.generic': 'Das Dokument konnte nicht gesendet werden.',
     },
 };
 
@@ -198,6 +226,19 @@ function translate(lang, key, params = {}) {
         text = TRANSLATIONS[DEFAULT_LANGUAGE][key] ?? key;
     }
     return text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match));
+}
+
+/**
+ * A random id for a document transfer. crypto.randomUUID() exists only in
+ * secure contexts (https, localhost), and an edition may well be served over
+ * plain http in a local network; getRandomValues() works everywhere.
+ *
+ * @returns {string}
+ */
+function generateTransferId() {
+    if (typeof crypto.randomUUID === 'function' && window.isSecureContext) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 const componentTemplate = `
@@ -525,6 +566,69 @@ const componentTemplate = `
     .member-actions .icon-button {
         width: 18px;
         height: 18px;
+    }
+
+    .share-targets {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .share-target-row {
+        display: grid;
+        grid-template-columns: 32px 1fr;
+        align-items: center;
+        gap: 14px;
+        width: 100%;
+        min-height: 60px;
+        padding: 12px 16px;
+        border: none;
+        border-radius: 12px;
+        background: var(--_ws-secondary);
+        color: var(--_ws-primary);
+        font-family: inherit;
+        font-size: 1rem;
+        font-weight: 600;
+        text-align: left;
+        cursor: pointer;
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+
+    .share-target-row:hover:not([disabled]),
+    .share-target-row:focus-visible {
+        background: color-mix(in oklch, var(--_ws-secondary) 90%, black);
+    }
+
+    .share-target-row:active:not([disabled]) {
+        background: color-mix(in oklch, var(--_ws-secondary) 80%, black);
+    }
+
+    .share-target-row[disabled] {
+        cursor: default;
+    }
+
+    .share-target-row[disabled] .member-icon,
+    .share-target-row[disabled] .member-name {
+        opacity: 0.5;
+    }
+
+    .share-target-row .member-icon {
+        width: 32px;
+        height: 32px;
+    }
+
+    .share-target-row .member-name {
+        font-size: 1rem;
+    }
+
+    .share-empty {
+        font-size: 0.9rem;
+        opacity: 0.7;
+        text-align: center;
+        margin: 12px 0;
     }
 
     #bottom-row {
@@ -1014,6 +1118,13 @@ class EdiromConnectedWorkspace extends HTMLElement {
         this._applyingKeys = new Set(); // keys whose remote apply is in flight
         this._stateReady = false;   // false until the initial state exchange finished
         this._stateEpoch = 0;       // bumped whenever a session starts/ends; invalidates async work
+
+        // Sending documents to other members (see "Document Transfer" below).
+        this._pendingShare = null;          // { transferId, targetName, resolve } while waiting for the server's answer
+        this._pickResolve = null;           // resolves the member chosen on the send target page (null = cancelled)
+        this._documentHandler = null;       // { open } registered by the host app
+        this._incomingQueue = Promise.resolve(); // received documents are opened one after the other
+        this._closingHandler = null;        // transitionend handler of a popover close in progress
     }
 
     // -------------------------------------------------------------------------
@@ -1075,6 +1186,15 @@ class EdiromConnectedWorkspace extends HTMLElement {
         return this._connectionState === 'session' ? this._sessionId : null;
     }
 
+    /**
+     * Whether documents can be sent from here at all: a WebSocket server is
+     * configured. Being in a session is not required, `shareDocument` guides
+     * the user into one.
+     */
+    get canShare() {
+        return !!this.wsUrl;
+    }
+
     static get observedAttributes() {
         return ['ws-url', 'session', 'invite-url', 'lang'];
     }
@@ -1132,6 +1252,7 @@ class EdiromConnectedWorkspace extends HTMLElement {
             this._webSocket = null;
         }
         this._resetStateSync();
+        this._abortShare();
     }
 
     attributeChangedCallback(name, oldValue, newValue) {
@@ -1268,7 +1389,12 @@ class EdiromConnectedWorkspace extends HTMLElement {
         this._closePopover();
     }
 
-    _openPopover = () => {
+    /**
+     * Opens the session popover. With `pageName`, it shows that page as a fresh
+     * start (no Back history), also if the popover is open already.
+     */
+    _openPopover = (pageName = null) => {
+        this._cancelClosing();
         const btnRect = this._wsButton.getBoundingClientRect();
         const btnCenterX = btnRect.left + btnRect.width / 2;
         const btnCenterY = btnRect.top + btnRect.height / 2;
@@ -1276,10 +1402,31 @@ class EdiromConnectedWorkspace extends HTMLElement {
         const popoverTop = window.innerHeight * 0.025;
         this._sessionPopover.style.setProperty('--popover-origin-x', `${btnCenterX - popoverLeft}px`);
         this._sessionPopover.style.setProperty('--popover-origin-y', `${btnCenterY - popoverTop}px`);
-        if (this._currentPageName === null) {
+        if (pageName) {
+            this._pageHistory = [];
+            this._switchPage(pageName, { pushHistory: false });
+        } else if (this._currentPageName === null) {
             this._switchPage(this._startPageForState(), { pushHistory: false });
         }
-        this._sessionPopover.showPopover();
+        if (!this._sessionPopover.matches(':popover-open')) this._sessionPopover.showPopover();
+        // Opened for something the user asked a host for (e.g. a document's share button): take the focus, so
+        // that the keyboard works in the popover and Escape reaches it. Left in the host, Escape would go to the
+        // host instead (an ExtJS window, for one, closes itself on Escape).
+        if (pageName) this._focusPopover();
+    }
+
+    _focusPopover = () => {
+        const target = this._sessionContent?.querySelector('.share-target-row:not([disabled])') ?? this._closeButton;
+        target?.focus({ preventScroll: true });
+    }
+
+    // A click outside the popover starts closing it before the click's own handler runs (e.g. a host's
+    // share button that opens the popover again): stop the close, so the popover stays open.
+    _cancelClosing = () => {
+        if (!this._closingHandler) return;
+        this._sessionPopover.removeEventListener('transitionend', this._closingHandler);
+        this._closingHandler = null;
+        this._sessionPopover.classList.remove('closing');
     }
 
     _startPageForState = () => {
@@ -1289,16 +1436,21 @@ class EdiromConnectedWorkspace extends HTMLElement {
     }
 
     _closePopover = () => {
+        // Closing the send target page without choosing a device cancels sending.
+        this._endPick(null);
+        if (this._closingHandler) return;
         this._sessionPopover.classList.add('closing');
         const handler = (event) => {
             if (event.propertyName === 'transform') {
                 this._sessionPopover.removeEventListener('transitionend', handler);
+                this._closingHandler = null;
                 this._sessionPopover.classList.remove('closing');
                 this._sessionPopover.hidePopover();
                 this._pageHistory = [];
                 this._currentPageName = null;
             }
         };
+        this._closingHandler = handler;
         this._sessionPopover.addEventListener('transitionend', handler);
     }
 
@@ -1401,6 +1553,7 @@ class EdiromConnectedWorkspace extends HTMLElement {
         this._sessionId = null;
         this._sessionData = null;
         this._resetStateSync();
+        this._abortShare();
 
         // This connection attempt is a silent resume if that's what asked for it.
         this._joinIsSilentResume = this._silentResume;
@@ -1426,6 +1579,8 @@ class EdiromConnectedWorkspace extends HTMLElement {
             // server keeps this client's place, and nothing here is worth showing.
             if (this._pageHiding) return;
             const wasInSession = this._connectionState === 'session';
+            // The session is gone, and with it any document on its way: the host keeps it.
+            this._abortShare();
             const reason = this._disconnectReason;
             this._disconnectReason = null;
             this._joiningSessionId = null;
@@ -1698,6 +1853,10 @@ class EdiromConnectedWorkspace extends HTMLElement {
             this._handleSyncState(dataJson.payload?.patch).catch((error) => {
                 console.error('EdiromConnectedWorkspace: applying syncState failed.', error);
             });
+        } else if (protocol.matches(dataJson, 'incomingDocument')) {
+            this._handleIncomingDocument(dataJson);
+        } else if (protocol.matches(dataJson, 'documentTransferResult')) {
+            this._handleTransferResult(dataJson);
         } else if (dataJson.message || dataJson.type) {
             this.dispatchEvent(new CustomEvent('received-message', {
                 detail: dataJson,
@@ -1911,6 +2070,192 @@ class EdiromConnectedWorkspace extends HTMLElement {
     }
 
     // -------------------------------------------------------------------------
+    // Document Transfer
+    //
+    // Hands a document (a link such as `xmldb:exist:///…/doc.xml#measure12`)
+    // over to another member of the session (see DOCUMENT TRANSFER in
+    // ws-protocol.js). This component decides where it goes, guides the user
+    // (popover pages, toasts) and waits for the target's confirmation. The
+    // host app only says which link it shows (`shareDocument`) and opens what
+    // it receives (`registerDocumentHandler`).
+    // -------------------------------------------------------------------------
+
+    /**
+     * Sends a document to another device of the session. Depending on the
+     * session, it
+     * - opens the popover to join or create a session (not in one),
+     * - opens the session information to invite a device (alone in it),
+     * - sends straight to the only other member, or
+     * - lets the user pick the device on the "Send to device" page.
+     * Toasts tell the user what happened. The promise resolves once the
+     * outcome is known; only with `status: 'sent'` has the target opened
+     * the document, and the host should then close it on its side.
+     *
+     * @param {string} link - The document and position, e.g. `xmldb:exist:///db/…/source.xml#measure12`
+     * @returns {Promise<{status: 'sent'|'cancelled'|'failed', reason?: string, detail?: string|null,
+     *   targetName?: string, returnLink?: string|null}>} `returnLink`: a document the target sent
+     *   back in exchange (it shows only one at a time), which the host should open in its place.
+     *   `reason` for 'cancelled': noDocument, busy, notInSession, noOtherDevices, cancelled;
+     *   for 'failed': one of TRANSFER_FAILURE_REASONS or 'sessionEnded'.
+     */
+    shareDocument = async (link) => {
+        if (typeof link !== 'string' || link === '') return { status: 'cancelled', reason: 'noDocument' };
+        // One transfer at a time: a second click while one is running is ignored.
+        if (this._pendingShare || this._pickResolve) return { status: 'cancelled', reason: 'busy' };
+
+        if (this._connectionState !== 'session') {
+            this._openPopover(this._startPageForState());
+            this._showNotification(this._t('share.notInSession'), 'red');
+            return { status: 'cancelled', reason: 'notInSession' };
+        }
+
+        const targets = this._shareTargets();
+        if (targets.length === 0) {
+            this._openPopover('sessionInformation');
+            this._showNotification(this._t('share.noOtherDevices'), 'red');
+            return { status: 'cancelled', reason: 'noOtherDevices' };
+        }
+
+        let target;
+        if (targets.length === 1) {
+            target = targets[0];
+            if (!this._isShareTargetAvailable(target)) {
+                const targetName = this._memberName(target);
+                this._showNotification(this._t('share.failed.unavailable', { name: targetName }), 'red');
+                return { status: 'failed', reason: protocol.TRANSFER_FAILURE_REASONS.targetUnavailable, targetName };
+            }
+        } else {
+            target = await this._pickShareTarget();
+            if (!target) return { status: 'cancelled', reason: 'cancelled' };
+        }
+        return this._sendDocumentTo(target, link);
+    }
+
+    /**
+     * Registers how the host app opens a document another member sent here.
+     * Documents are opened one at a time, in the order they arrive.
+     *
+     * @param {Object} handler
+     * @param {(link: string, info: {fromName: string}) => Promise<{opened: boolean, reason?: string,
+     *   returnLink?: string|null}>} handler.open - Opens the document. `opened: false` (with a short
+     *   `reason`, e.g. 'notReady') leaves it with the sender. `returnLink`: a document this app had
+     *   open and gives back in exchange, because it shows only one at a time.
+     * @returns {() => void} Function that unregisters the handler
+     */
+    registerDocumentHandler = (handler) => {
+        if (!handler || typeof handler.open !== 'function') {
+            throw new Error('EdiromConnectedWorkspace: a document handler needs open().');
+        }
+        const entry = { open: handler.open };
+        this._documentHandler = entry;
+        return () => {
+            if (this._documentHandler === entry) this._documentHandler = null;
+        };
+    }
+
+    /** The other members of the session, whether they can receive right now or not. */
+    _shareTargets = () => (this._sessionData?.sessionMembers ?? []).filter(member => member.id !== this._clientId);
+
+    /** A member that is reconnecting (reloading its page) has no connection to receive anything on. */
+    _isShareTargetAvailable = (member) => member.status !== protocol.MEMBER_STATUS.reconnecting;
+
+    _memberName = (member) => member?.metadata?.name || this._t('member.unknown');
+
+    /** Shows the "Send to device" page; resolves with the member the user picks, or null if they cancel. */
+    _pickShareTarget = () => new Promise((resolve) => {
+        this._pickResolve = resolve;
+        this._openPopover('sendTargetPage');
+    })
+
+    /** Ends a running pick (no-op if none): `member` is the choice, null cancels. */
+    _endPick = (member) => {
+        const resolve = this._pickResolve;
+        if (!resolve) return;
+        this._pickResolve = null;
+        resolve(member);
+    }
+
+    _sendDocumentTo = (target, link) => new Promise((resolve) => {
+        const transferId = generateTransferId();
+        const targetName = this._memberName(target);
+        this._pendingShare = { transferId, targetName, resolve };
+        const sent = this._sendProtocolMessage('sendDocument', { transferId, targetClientId: target.id, link });
+        if (!sent) {
+            this._pendingShare = null;
+            this._showNotification(this._t('share.failed.generic'), 'red');
+            resolve({ status: 'failed', reason: 'sessionEnded', targetName });
+        }
+        // No timer here: the server answers in any case (delivered, refused, target left, timed out).
+    })
+
+    _handleTransferResult = (message) => {
+        const pending = this._pendingShare;
+        if (!pending || message.transferId !== pending.transferId) return;
+        this._pendingShare = null;
+        const targetName = message.targetName || pending.targetName;
+        if (message.delivered) {
+            const returnLink = typeof message.returnLink === 'string' && message.returnLink ? message.returnLink : null;
+            this._showNotification(this._t(returnLink ? 'share.swapped' : 'share.sent', { name: targetName }), 'green');
+            pending.resolve({ status: 'sent', targetName, returnLink });
+            return;
+        }
+        const reasons = protocol.TRANSFER_FAILURE_REASONS;
+        const textKey = {
+            [reasons.targetUnavailable]: 'share.failed.unavailable',
+            [reasons.targetLeft]: 'share.failed.left',
+            [reasons.targetNotFound]: 'share.failed.left',
+            [reasons.timeout]: 'share.failed.timeout',
+            [reasons.rejected]: 'share.failed.rejected'
+        }[message.reason] ?? 'share.failed.generic';
+        this._showNotification(this._t(textKey, { name: targetName }), 'red');
+        pending.resolve({ status: 'failed', reason: message.reason ?? 'unknown', detail: message.detail ?? null, targetName });
+    }
+
+    /** The session ended (or is being left): a pick is cancelled, a document on its way stays with the host. */
+    _abortShare = () => {
+        this._endPick(null);
+        const pending = this._pendingShare;
+        if (!pending) return;
+        this._pendingShare = null;
+        pending.resolve({ status: 'failed', reason: 'sessionEnded', targetName: pending.targetName });
+    }
+
+    _handleIncomingDocument = (message) => {
+        this._incomingQueue = this._incomingQueue
+            .then(() => this._openIncomingDocument(message))
+            .catch((error) => console.error('EdiromConnectedWorkspace: handling a received document failed.', error));
+    }
+
+    _openIncomingDocument = async ({ transferId, fromName, link }) => {
+        let result = { opened: false, reason: 'unsupported' };
+        if (this._documentHandler && typeof link === 'string') {
+            try {
+                result = (await this._documentHandler.open(link, { fromName: fromName || this._t('member.unknown') })) ?? { opened: false, reason: 'error' };
+            } catch (error) {
+                console.error('EdiromConnectedWorkspace: the document handler failed to open a received document.', error);
+                result = { opened: false, reason: 'error' };
+            }
+        }
+        const opened = result.opened === true;
+        this._sendProtocolMessage('documentResult', {
+            transferId,
+            opened,
+            reason: opened ? null : String(result.reason ?? 'unknown').slice(0, protocol.TRANSFER_LIMITS.maxReasonLength),
+            returnLink: opened && typeof result.returnLink === 'string' && result.returnLink ? result.returnLink : null
+        });
+        if (opened) {
+            this._showNotification(this._t('share.received', { name: fromName || this._t('member.unknown') }), 'green');
+        }
+    }
+
+    /** Sends a protocol message by name; false if there is no open connection. */
+    _sendProtocolMessage = (name, args) => {
+        if (this._webSocket?.readyState !== WebSocket.OPEN) return false;
+        this._webSocket.send(JSON.stringify(protocol.build(name, args)));
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
     // Session Info
     // -------------------------------------------------------------------------
 
@@ -1944,6 +2289,10 @@ class EdiromConnectedWorkspace extends HTMLElement {
         const membersList = this._sessionContent?.querySelector('#session-members-list');
         if (membersList) {
             this._renderMembersIntoList(membersList);
+        }
+        const shareTargetsList = this._sessionContent?.querySelector('#share-targets-list');
+        if (shareTargetsList) {
+            this._renderShareTargetsIntoList(shareTargetsList);
         }
     }
 
@@ -2084,6 +2433,8 @@ class EdiromConnectedWorkspace extends HTMLElement {
     // -------------------------------------------------------------------------
 
     _switchPage = (pageName, { pushHistory = true } = {}) => {
+        // Moving away from the send target page without choosing a device cancels sending.
+        if (pageName !== 'sendTargetPage') this._endPick(null);
         if (pushHistory && this._currentPageName !== null) {
             this._pageHistory.push(this._currentPageName);
         }
@@ -2097,6 +2448,7 @@ class EdiromConnectedWorkspace extends HTMLElement {
             case 'invitePage': pageEl = this._buildInvitePage(); break;
             case 'joinPage': pageEl = this._buildJoinPage(); break;
             case 'failedConnectionPage': pageEl = this._buildFailedConnectionPage(); break;
+            case 'sendTargetPage': pageEl = this._buildSendTargetPage(); break;
             default:
                 console.warn(`EdiromConnectedWorkspace: unknown page "${pageName}"`);
                 return;
@@ -2480,9 +2832,83 @@ class EdiromConnectedWorkspace extends HTMLElement {
         return page;
     }
 
+    _buildSendTargetPage = () => {
+        const page = document.createElement('div');
+        page.className = 'page-send-target';
+
+        const h1 = document.createElement('h1');
+        h1.textContent = this._t('share.title');
+        page.appendChild(h1);
+
+        const list = document.createElement('div');
+        list.id = 'share-targets-list';
+        list.className = 'share-targets';
+        this._renderShareTargetsIntoList(list);
+        page.appendChild(list);
+
+        return page;
+    }
+
     // -------------------------------------------------------------------------
     // Page Helpers
     // -------------------------------------------------------------------------
+
+    /**
+     * The device icon (with its type as tooltip) and the name of a member, as
+     * both member lists show them. A reconnecting member gets a status note.
+     * @returns {{iconCol: HTMLElement, nameCol: HTMLElement, nameSpan: HTMLElement}}
+     */
+    _buildMemberIdentity = (member) => {
+        const iconCol = document.createElement('div');
+        iconCol.className = 'member-icon';
+        const deviceIcon = document.createElement('edirom-icon');
+        const reportedType = member.metadata?.deviceType;
+        const deviceType = Object.hasOwn(DEVICE_TYPES, reportedType) ? DEVICE_TYPES[reportedType] : DEVICE_TYPES.unknown;
+        deviceIcon.setAttribute('name', deviceType.icon);
+        iconCol.title = this._t(deviceType.labelKey);
+        deviceIcon.setAttribute('size', 'fill');
+        iconCol.appendChild(deviceIcon);
+
+        const nameCol = document.createElement('div');
+        nameCol.className = 'member-name';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = member.metadata?.name ?? '—';
+        nameCol.appendChild(nameSpan);
+        if (member.status === protocol.MEMBER_STATUS.reconnecting) {
+            const statusSpan = document.createElement('span');
+            statusSpan.className = 'member-status';
+            statusSpan.textContent = this._t('member.reconnecting');
+            nameCol.appendChild(statusSpan);
+        }
+        return { iconCol, nameCol, nameSpan };
+    }
+
+    /** The other members as big buttons; choosing one sends the document there (see `shareDocument`). */
+    _renderShareTargetsIntoList = (container) => {
+        container.innerHTML = '';
+        const targets = this._shareTargets();
+        if (targets.length === 0) {
+            const empty = document.createElement('p');
+            empty.className = 'share-empty';
+            empty.textContent = this._t('share.noTargets');
+            container.appendChild(empty);
+            return;
+        }
+        for (const member of targets) {
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'share-target-row';
+            row.disabled = !this._isShareTargetAvailable(member);
+            const { iconCol, nameCol } = this._buildMemberIdentity(member);
+            row.appendChild(iconCol);
+            row.appendChild(nameCol);
+            row.addEventListener('click', () => {
+                this._endPick(member);
+                this._closePopover();
+            });
+            container.appendChild(row);
+        }
+    }
 
     _renderMembersIntoList = (container) => {
         container.innerHTML = '';
@@ -2496,30 +2922,9 @@ class EdiromConnectedWorkspace extends HTMLElement {
             const row = document.createElement('div');
             row.className = isReconnecting ? 'member-row reconnecting' : 'member-row';
 
-            // Col 1: device icon
-            const iconCol = document.createElement('div');
-            iconCol.className = 'member-icon';
-            const deviceIcon = document.createElement('edirom-icon');
-            const reportedType = member.metadata?.deviceType;
-            const deviceType = Object.hasOwn(DEVICE_TYPES, reportedType) ? DEVICE_TYPES[reportedType] : DEVICE_TYPES.unknown;
-            deviceIcon.setAttribute('name', deviceType.icon);
-            iconCol.title = this._t(deviceType.labelKey);
-            deviceIcon.setAttribute('size', 'fill');
-            iconCol.appendChild(deviceIcon);
+            // Col 1: device icon, col 2: client name
+            const { iconCol, nameCol, nameSpan } = this._buildMemberIdentity(member);
             row.appendChild(iconCol);
-
-            // Col 2: client name
-            const nameCol = document.createElement('div');
-            nameCol.className = 'member-name';
-            const nameSpan = document.createElement('span');
-            nameSpan.textContent = member.metadata?.name ?? '—';
-            nameCol.appendChild(nameSpan);
-            if (isReconnecting) {
-                const statusSpan = document.createElement('span');
-                statusSpan.className = 'member-status';
-                statusSpan.textContent = this._t('member.reconnecting');
-                nameCol.appendChild(statusSpan);
-            }
             row.appendChild(nameCol);
 
             // Col 3: action buttons

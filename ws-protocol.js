@@ -18,7 +18,7 @@
 // newer server (or vice versa) misunderstand each other. The server rejects
 // any connection whose `protocolVersion` differs (see ERROR_REASONS.protocolMismatch),
 // including one that sends none.
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export const CONNECT_PARAMS = {
     ping: 'ping',
@@ -121,6 +121,21 @@ export const MESSAGES_TO_CLIENT = {
     syncState: {
         channel: 'type',
         build: ({ patch }) => ({ type: 'syncState', payload: { patch } })
+    },
+    // Another member sends this client a document (see DOCUMENT TRANSFER). The
+    // client answers with documentResult, carrying the same transferId.
+    incomingDocument: {
+        channel: 'response',
+        build: ({ transferId, fromClientId, fromName, link }) => ({ response: 'incomingDocument', transferId, fromClientId, fromName, link })
+    },
+    // The outcome of this client's sendDocument. `delivered` is true once the
+    // target opened the document; otherwise `reason` is one of
+    // TRANSFER_FAILURE_REASONS, and for `rejected` the target's own reason is
+    // passed on as `detail`. `returnLink` is a document the target sent back
+    // in exchange (it can show only one at a time), or null.
+    documentTransferResult: {
+        channel: 'response',
+        build: ({ transferId, delivered, reason = null, detail = null, returnLink = null, targetName = null }) => ({ response: 'documentTransferResult', transferId, delivered, reason, detail, returnLink, targetName })
     }
 };
 
@@ -146,6 +161,20 @@ export const MESSAGES_TO_SERVER = {
     dissolveSession: {
         channel: 'message',
         build: () => ({ message: 'dissolveSession' })
+    },
+    // Sends a document (a link such as `xmldb:exist:///db/…/doc.xml#id`) to
+    // another member of the session, see DOCUMENT TRANSFER. `transferId` is
+    // chosen by the sender and comes back in documentTransferResult.
+    sendDocument: {
+        channel: 'message',
+        build: ({ transferId, targetClientId, link }) => ({ message: 'sendDocument', transferId, targetClientId, link })
+    },
+    // The target's answer to incomingDocument: whether it opened the document.
+    // `reason` says why not (free text for the sender's host, e.g. 'notReady').
+    // `returnLink` is a document the target hands back in exchange, or null.
+    documentResult: {
+        channel: 'message',
+        build: ({ transferId, opened, reason = null, returnLink = null }) => ({ message: 'documentResult', transferId, opened, reason, returnLink })
     },
     // Reports a client-side state change. `cause: 'syncResult'` marks a client
     // reporting what it actually applied after a syncState push — the server
@@ -189,6 +218,44 @@ export const ERROR_REASONS = {
 export const MEMBER_STATUS = {
     connected: 'connected',
     reconnecting: 'reconnecting'
+};
+
+// -----------------------------------------------------------------------
+// DOCUMENT TRANSFER — handing a document over to another member.
+//
+//   sender  --sendDocument-------------->  server
+//   server  --incomingDocument---------->  target
+//   target  --documentResult------------>  server   (after trying to open it)
+//   server  --documentTransferResult---->  sender
+//
+// The sender closes its document only once `delivered` is true, so nothing
+// is lost when the target can't take it. The server refuses right away
+// when the target isn't in the session or is reconnecting, reports
+// `targetLeft` when the target drops before answering, and `timeout` when
+// it doesn't answer within its time limit. A target that can show only one
+// document at a time sends the one it had open back as `returnLink`.
+// -----------------------------------------------------------------------
+
+export const TRANSFER_FAILURE_REASONS = {
+    // No member with targetClientId in the sender's session.
+    targetNotFound: 'targetNotFound',
+    // The target is reconnecting (no socket right now).
+    targetUnavailable: 'targetUnavailable',
+    // The target left or lost its connection before answering.
+    targetLeft: 'targetLeft',
+    // The target didn't answer in time.
+    timeout: 'timeout',
+    // The target answered that it could not open the document (see `detail`).
+    rejected: 'rejected',
+    // Malformed request: missing/oversized fields, the sender itself as target, a reused transferId.
+    invalid: 'invalid'
+};
+
+// Upper bounds the server enforces on client-supplied transfer fields.
+export const TRANSFER_LIMITS = {
+    maxLinkLength: 2048,
+    maxTransferIdLength: 64,
+    maxReasonLength: 64
 };
 
 // -----------------------------------------------------------------------
